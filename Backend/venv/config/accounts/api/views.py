@@ -1,5 +1,6 @@
 from datetime import timedelta
 import random
+import token
 from django.template.loader import render_to_string
 from django.core.mail import EmailMultiAlternatives
 from django.db.models import Q
@@ -12,6 +13,7 @@ from rest_framework.permissions import (
     AllowAny, 
     IsAuthenticated
 )
+from django.db import transaction
 from rest_framework_simplejwt.token_blacklist.models import (
     OutstandingToken,
     BlacklistedToken
@@ -27,6 +29,55 @@ from .serializers import (
     UserSerializer,
     UserAdminSerializer,
 )
+import secrets
+from rest_framework.throttling import ScopedRateThrottle
+
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+OTP_LIFETIME = timedelta(minutes=10)
+RESEND_COOLDOWN = timedelta(seconds=60)
+
+
+def generate_code():
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def create_otp_and_send(user):
+    """ينشئ كود جديد ويرسله. يرفع Exception إذا فشل الإرسال."""
+    EmailVerificationOTP.objects.filter(user=user, is_used=False).delete()
+
+    code = generate_code()
+    EmailVerificationOTP.objects.create(
+        user=user,
+        code=code,
+        expires_at=timezone.now() + OTP_LIFETIME,
+    )
+
+    html_message = render_to_string(
+        "emails/verify_email.html",
+        {"username": user.username, "code": code},
+    )
+    text_message = (
+        f"Hello {user.username},\n\n"
+        "Thank you for creating an AlgoHub account.\n\n"
+        f"Your verification code is: {code}\n\n"
+        "This code will expire in 10 minutes.\n\n"
+        "If you did not create this account, you can safely ignore this email.\n\n"
+        "AlgoHub"
+    )
+    email = EmailMultiAlternatives(
+        subject="Verify your AlgoHub account",
+        body=text_message,
+        from_email=None,
+        to=[user.email],
+    )
+    email.attach_alternative(html_message, "text/html")
+    email.send(fail_silently=False)
 
 class LoginAPI(APIView):
     permission_classes = [AllowAny]
@@ -39,8 +90,8 @@ class LoginAPI(APIView):
                 status=400
             )
         user = User.objects.filter(
-            Q(email=login) |
-            Q(username=login)
+            Q(email__iexact=login) |
+            Q(username__iexact=login)
         ).first()
         if not user:
             return api_error(
@@ -80,78 +131,129 @@ class LoginAPI(APIView):
 
 class RegisterAPI(APIView):
     permission_classes = [AllowAny]
+
     def post(self, request):
-        serializer = RegisterSerializer(
-            data=request.data
-        )
+        serializer = RegisterSerializer(data=request.data)
         if not serializer.is_valid():
             return api_error(
                 errors=serializer.errors,
                 message="Validation error",
-                status=400
+                status=400,
             )
-        user = serializer.save()
-        user.is_active = False
-        user.email_verified = False
-        user.save(
-            update_fields=[
-                'is_active',
-                'email_verified'
-            ]
-        )
-        EmailVerificationOTP.objects.filter(
-            user=user,
-            is_used=False
-        ).delete()
-        code = str(
-            random.randint(100000, 999999)
-        )
-        EmailVerificationOTP.objects.create(
-            user=user,
-            code=code,
-            expires_at=timezone.now() + timedelta(
-                minutes=10
+
+        data = serializer.validated_data
+
+        try:
+            # إذا فشل أي شيء داخل هذه الكتلة (بما فيه الإيميل) يتم التراجع عن كل شيء
+            with transaction.atomic():
+                # حذف أي حساب غير متحقق منه بنفس الإيميل أو اليوزرنيم
+                User.objects.filter(email_verified=False).filter(
+                    Q(email__iexact=data['email']) |
+                    Q(username__iexact=data['username'])
+                ).delete()
+
+                user = User.objects.create_user(
+                    username=data['username'],
+                    email=data['email'],
+                    password=data['password'],
+                    role='USER',
+                )
+                user.is_active = False
+                user.email_verified = False
+                user.save(update_fields=['is_active', 'email_verified'])
+
+                create_otp_and_send(user)
+
+        except Exception:
+            logger.exception("Register failed")
+            return api_error(
+                message="Could not send verification email. Please try again.",
+                status=503,
             )
-        )
-        html_message = render_to_string(
-            "emails/verify_email.html",
-            {
-                "username": user.username,
-                "code": code,
-            }
-        )
-        text_message = (
-            f"Hello {user.username},\n\n"
-            "Thank you for creating an AlgoHub account.\n\n"
-            f"Your verification code is: {code}\n\n"
-            "This code will expire in 10 minutes.\n\n"
-            "If you did not create this account, "
-            "you can safely ignore this email.\n\n"
-            "AlgoHub"
-        )
-        email = EmailMultiAlternatives(
-            subject="Verify your AlgoHub account",
-            body=text_message,
-            from_email=None,
-            to=[user.email]
-        )
-        email.attach_alternative(
-            html_message,
-            "text/html"
-        )
-        email.send()
+
         return api_success(
             data={
                 "id": user.id,
                 "username": user.username,
                 "email": user.email,
             },
-            message=(
-                "Account created. "
-                "Verification code sent to your email."
-            ),
-            status=201
+            message="Account created. Verification code sent to your email.",
+            status=201,
         )
+# class RegisterAPI(APIView):
+#     permission_classes = [AllowAny]
+#     def post(self, request):
+#         serializer = RegisterSerializer(
+#             data=request.data
+#         )
+#         if not serializer.is_valid():
+#             return api_error(
+#                 errors=serializer.errors,
+#                 message="Validation error",
+#                 status=400
+#             )
+#         user = serializer.save()
+#         user.is_active = False
+#         user.email_verified = False
+#         user.save(
+#             update_fields=[
+#                 'is_active',
+#                 'email_verified'
+#             ]
+#         )
+#         EmailVerificationOTP.objects.filter(
+#             user=user,
+#             is_used=False
+#         ).delete()
+#         code = str(
+#             random.randint(100000, 999999)
+#         )
+#         EmailVerificationOTP.objects.create(
+#             user=user,
+#             code=code,
+#             expires_at=timezone.now() + timedelta(
+#                 minutes=10
+#             )
+#         )
+#         html_message = render_to_string(
+#             "emails/verify_email.html",
+#             {
+#                 "username": user.username,
+#                 "code": code,
+#             }
+#         )
+#         text_message = (
+#             f"Hello {user.username},\n\n"
+#             "Thank you for creating an AlgoHub account.\n\n"
+#             f"Your verification code is: {code}\n\n"
+#             "This code will expire in 10 minutes.\n\n"
+#             "If you did not create this account, "
+#             "you can safely ignore this email.\n\n"
+#             "AlgoHub"
+#         )
+#         email = EmailMultiAlternatives(
+#             subject="Verify your AlgoHub account",
+#             body=text_message,
+#             from_email=None,
+#             to=[user.email]
+#         )
+#         email.attach_alternative(
+#             html_message,
+#             "text/html"
+#         )
+#         email.send()
+#         return api_success(
+#             data={
+#                 "id": user.id,
+#                 "username": user.username,
+#                 "email": user.email,
+#             },
+#             message=(
+#                 "Account created. "
+#                 "Verification code sent to your email."
+#             ),
+#             status=201
+#         )
     
 class MeAPI(APIView):
     permission_classes = [IsAuthenticated]
@@ -277,85 +379,143 @@ class DeleteMyAccountAPI(APIView):
             message="Account deleted successfully"
         )
 
+def send_otp_email(user, code, template, subject, intro):
+    html_message = render_to_string(
+        template,
+        {"username": user.username, "code": code},
+    )
+    text_message = (
+        f"Hello {user.username},\n\n"
+        f"{intro}\n\n"
+        f"Your code is: {code}\n\n"
+        "This code will expire in 10 minutes.\n\n"
+        "If you did not request this, you can safely ignore this email.\n\n"
+        "AlgoHub"
+    )
+    email = EmailMultiAlternatives(
+        subject=subject,
+        body=text_message,
+        from_email=None,
+        to=[user.email],
+    )
+    email.attach_alternative(html_message, "text/html")
+    email.send(fail_silently=False)
+
 class ForgotPasswordAPI(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "resend_email"
     permission_classes = [AllowAny]
+
     def post(self, request):
-        email = request.data.get('email')
+        email = (request.data.get('email') or '').strip()
         if not email:
-            return api_error(
-                message="Email is required",
-                status=400
-            )
-        user = User.objects.filter(
-            email=email
-        ).first()
+            return api_error(message="Email is required", status=400)
+
+        generic_ok = api_success(
+            message="If the account exists, a code was sent."
+        )
+
+        user = User.objects.filter(email__iexact=email, is_active=True).first()
         if not user:
+            return generic_ok
+
+        try:
+            with transaction.atomic():
+                PasswordResetOTP.objects.filter(user=user, is_used=False).delete()
+                code = generate_code()
+                PasswordResetOTP.objects.create(
+                    user=user,
+                    code=code,
+                    expires_at=timezone.now() + OTP_LIFETIME,
+                )
+                send_otp_email(
+                    user,
+                    code,
+                    template="emails/reset_password.html",
+                    subject="Reset your AlgoHub password",
+                    intro="We received a request to reset your AlgoHub password.",
+                )
+        except Exception:
+            logger.exception("Forgot password failed")
             return api_error(
-                message="User not found",
-                status=404
+                message="Could not send email. Please try again.",
+                status=503,
             )
 
-        PasswordResetOTP.objects.filter(
-            user=user,
-            is_used=False
-        ).delete()
+        return generic_ok
 
-        # Generate new OTP
-        code = str(
-            random.randint(100000, 999999)
-        )
+# class ForgotPasswordAPI(APIView):
+#     throttle_classes = [ScopedRateThrottle]
+#     throttle_scope = "resend_email"
+#     permission_classes = [AllowAny]
+#     def post(self, request):
+#         email = request.data.get('email')
+#         if not email:
+#             return api_error(
+#                 message="Email is required",
+#                 status=400
+#             )
+#         user = User.objects.filter(email__iexact=email, is_active=True).first()
+#         if not user:
+#             return api_success(message="If the account exists, a code was sent.")
+#         try:
+#             with transaction.atomic():
+#                 PasswordResetOTP.objects.filter(user=user, is_used=False).delete()
+#                 code = generate_code()
+#                 PasswordResetOTP.objects.create(
+#                     user=user, code=code,
+#                     expires_at=timezone.now() + OTP_LIFETIME
+#                 )
+#                 # ... بناء الرسالة ...
+#                 email_message.send(fail_silently=False)
+#         except Exception:
+#             return api_error(message="Could not send email. Try again.", status=503)
 
-        PasswordResetOTP.objects.create(
-            user=user,
-            code=code,
-            expires_at=timezone.now() + timedelta(
-                minutes=10
-            )
-        )
+#         # Render HTML email template
+#         html_message = render_to_string(
+#             "emails/reset_password.html",
+#             {
+#                 "username": user.username,
+#                 "code": code,
+#             }
+#         )
 
-        # Render HTML email template
-        html_message = render_to_string(
-            "emails/reset_password.html",
-            {
-                "username": user.username,
-                "code": code,
-            }
-        )
+#         # Plain-text fallback
+#         text_message = (
+#             f"Hello {user.username},\n\n"
+#             "We received a request to reset your "
+#             "AlgoHub password.\n\n"
+#             f"Your password reset code is: {code}\n\n"
+#             "This code will expire in 10 minutes.\n\n"
+#             "If you did not request a password reset, "
+#             "you can safely ignore this email.\n\n"
+#             "AlgoHub"
+#         )
 
-        # Plain-text fallback
-        text_message = (
-            f"Hello {user.username},\n\n"
-            "We received a request to reset your "
-            "AlgoHub password.\n\n"
-            f"Your password reset code is: {code}\n\n"
-            "This code will expire in 10 minutes.\n\n"
-            "If you did not request a password reset, "
-            "you can safely ignore this email.\n\n"
-            "AlgoHub"
-        )
+#         # Create email
+#         email_message = EmailMultiAlternatives(
+#             subject="Reset your AlgoHub password",
+#             body=text_message,
+#             from_email=self.settings.EMAIL_HOST_USER,
+#             to=[user.email]
+#         )
 
-        # Create email
-        email_message = EmailMultiAlternatives(
-            subject="Reset your AlgoHub password",
-            body=text_message,
-            from_email=self.settings.EMAIL_HOST_USER,
-            to=[user.email]
-        )
+#         # Attach HTML version
+#         email_message.attach_alternative(
+#             html_message,
+#             "text/html"
+#         )
 
-        # Attach HTML version
-        email_message.attach_alternative(
-            html_message,
-            "text/html"
-        )
+#         # Send email
+#         email_message.send()
 
-        # Send email
-        email_message.send()
-
-        return api_success(
-            message="OTP sent successfully"
-        )
+#         return api_success(
+#             message="OTP sent successfully"
+#         )
 
 class VerifyOTPAPI(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "verify_otp"
     permission_classes = [AllowAny]
     def post(self, request):
         email = request.data.get('email')
@@ -366,12 +526,12 @@ class VerifyOTPAPI(APIView):
                 status=400
             )
         user = User.objects.filter(
-            email=email
+            email__iexact=email
         ).first()
         if not user:
             return api_error(
-                message="Invalid email",
-                status=404
+                message="Invalid email or code",
+                status=400
             )
         otp = PasswordResetOTP.objects.filter(
             user=user,
@@ -380,7 +540,7 @@ class VerifyOTPAPI(APIView):
         ).first()
         if not otp:
             return api_error(
-                message="Invalid code",
+                message="Invalid email or code",
                 status=400
             )
         if timezone.now() > otp.expires_at:
@@ -391,8 +551,9 @@ class VerifyOTPAPI(APIView):
         return api_success(
             message="OTP verified successfully"
         )
-
 class ResetPasswordAPI(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "verify_otp"
     permission_classes = [AllowAny]
     def post(self, request):
         email = request.data.get('email')
@@ -439,10 +600,16 @@ class ResetPasswordAPI(APIView):
                 message="Code expired",
                 status=400
             )
+        try:
+            validate_password(new_password, user)
+        except DjangoValidationError as e:
+            return api_error(message=" ".join(e.messages), status=400)
         user.set_password(new_password)
         user.save()
         otp.is_used = True
         otp.save()
+        for token in OutstandingToken.objects.filter(user=user):
+            BlacklistedToken.objects.get_or_create(token=token)
         return api_success(
             message="Password reset successfully"
         )
@@ -480,8 +647,14 @@ class ChangePasswordAPI(APIView):
                 message="New password must be different from the old password",
                 status=400
             )
+        try:
+            validate_password(new_password, user)
+        except DjangoValidationError as e:
+            return api_error(message=" ".join(e.messages), status=400)
         user.set_password(new_password)
         user.save()
+        for token in OutstandingToken.objects.filter(user=user):
+            BlacklistedToken.objects.get_or_create(token=token)
         return api_success(
             message="Password changed successfully"
         )
@@ -501,6 +674,8 @@ class LogoutAllDevicesAPI(APIView):
         )
 
 class VerifyEmailAPI(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "verify_email"
     permission_classes = [AllowAny]
     def post(self, request):
         email = request.data.get('email')
@@ -511,7 +686,7 @@ class VerifyEmailAPI(APIView):
                 status=400
             )
         user = User.objects.filter(
-            email=email
+            email__iexact=email
         ).first()
         if not user:
             return api_error(
@@ -535,7 +710,7 @@ class VerifyEmailAPI(APIView):
             )
         if timezone.now() > otp.expires_at:
             return api_error(
-                message="Verification code expired",
+                message="Verification code expired. Please request a new code.",
                 status=400
             )
         user.email_verified = True
@@ -553,70 +728,106 @@ class VerifyEmailAPI(APIView):
         return api_success(
             message="Email verified successfully. You can now login."
         )
-    
+
 class ResendVerificationOTPAPI(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "resend_email"
     permission_classes = [AllowAny]
+
     def post(self, request):
-        email = request.data.get('email')
+        email = (request.data.get('email') or '').strip().lower()
         if not email:
-            return api_error(
-                message="Email is required",
-                status=400
-            )
-        user = User.objects.filter(
-            email=email
-        ).first()
+            return api_error(message="Email is required", status=400)
+
+        generic_ok = api_success(
+            message="If the account exists and is not verified, a new code was sent."
+        )
+
+        user = User.objects.filter(email__iexact=email, email_verified=False).first()
         if not user:
+            return generic_ok  # لا نكشف إن كان الإيميل موجوداً أم لا
+
+        # فترة انتظار: نعرف وقت الإنشاء من expires_at دون تعديل الموديل
+        last = (
+            EmailVerificationOTP.objects.filter(user=user)
+            .order_by('-expires_at').first()
+        )
+        if last and (last.expires_at - OTP_LIFETIME) > timezone.now() - RESEND_COOLDOWN:
             return api_error(
-                message="Invalid email",
-                status=404
+                message="Please wait a minute before requesting another code.",
+                status=429,
             )
-        if user.email_verified:
-            return api_error(
-                message="Email is already verified",
-                status=400
-            )
-        EmailVerificationOTP.objects.filter(
-            user=user,
-            is_used=False
-        ).delete()
-        code = str(
-            random.randint(100000, 999999)
-        )
-        EmailVerificationOTP.objects.create(
-            user=user,
-            code=code,
-            expires_at=timezone.now() + timedelta(
-                minutes=10
-            )
-        )
-        html_message = render_to_string(
-            "emails/verify_email.html",
-            {
-                "username": user.username,
-                "code": code,
-            }
-        )
-        text_message = (
-            f"Hello {user.username},\n\n"
-            "Here is your new AlgoHub verification code.\n\n"
-            f"Your new verification code is: {code}\n\n"
-            "This code will expire in 10 minutes.\n\n"
-            "If you did not request a new verification code, "
-            "you can safely ignore this email.\n\n"
-            "AlgoHub"
-        )
-        email_message = EmailMultiAlternatives(
-            subject="Verify your AlgoHub account",
-            body=text_message,
-            from_email=None,
-            to=[user.email]
-        )
-        email_message.attach_alternative(
-            html_message,
-            "text/html"
-        )
-        email_message.send()
-        return api_success(
-            message="A new verification code has been sent"
-        )
+
+        try:
+            create_otp_and_send(user)
+        except Exception:
+            return api_error(message="Could not send email. Try again.", status=503)
+
+        return generic_ok
+
+# class ResendVerificationOTPAPI(APIView):
+#     permission_classes = [AllowAny]
+#     def post(self, request):
+#         email = request.data.get('email')
+#         if not email:
+#             return api_error(
+#                 message="Email is required",
+#                 status=400
+#             )
+#         user = User.objects.filter(
+#             email=email
+#         ).first()
+#         if not user:
+#             return api_error(
+#                 message="Invalid email",
+#                 status=404
+#             )
+#         if user.email_verified:
+#             return api_error(
+#                 message="Email is already verified",
+#                 status=400
+#             )
+#         EmailVerificationOTP.objects.filter(
+#             user=user,
+#             is_used=False
+#         ).delete()
+#         code = str(
+#             random.randint(100000, 999999)
+#         )
+#         EmailVerificationOTP.objects.create(
+#             user=user,
+#             code=code,
+#             expires_at=timezone.now() + timedelta(
+#                 minutes=10
+#             )
+#         )
+#         html_message = render_to_string(
+#             "emails/verify_email.html",
+#             {
+#                 "username": user.username,
+#                 "code": code,
+#             }
+#         )
+#         text_message = (
+#             f"Hello {user.username},\n\n"
+#             "Here is your new AlgoHub verification code.\n\n"
+#             f"Your new verification code is: {code}\n\n"
+#             "This code will expire in 10 minutes.\n\n"
+#             "If you did not request a new verification code, "
+#             "you can safely ignore this email.\n\n"
+#             "AlgoHub"
+#         )
+#         email_message = EmailMultiAlternatives(
+#             subject="Verify your AlgoHub account",
+#             body=text_message,
+#             from_email=None,
+#             to=[user.email]
+#         )
+#         email_message.attach_alternative(
+#             html_message,
+#             "text/html"
+#         )
+#         email_message.send()
+#         return api_success(
+#             message="A new verification code has been sent"
+#         )

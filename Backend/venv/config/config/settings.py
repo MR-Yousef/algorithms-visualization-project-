@@ -50,6 +50,11 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_SCHEMA_CLASS':
     'drf_spectacular.openapi.AutoSchema',
+    "DEFAULT_THROTTLE_RATES": {
+        "verify_email": "5/min",
+        "resend_email": "3/min",
+        "verify_otp": "5/min",
+    },
 
 }
 
